@@ -409,6 +409,39 @@ label {
 }
 .login-input:focus { border-color: var(--accent); }
 
+/* ---- Install button ---- */
+.install-btn {
+  position: fixed;
+  bottom: calc(var(--pp-height) + 1rem);
+  right: 1rem;
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  padding: .6rem 1rem .6rem .75rem;
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  color: var(--accent2);
+  font-size: .85rem;
+  font-weight: 600;
+  cursor: pointer;
+  z-index: 300;
+  opacity: 0;
+  transform: translateY(12px);
+  pointer-events: none;
+  transition: opacity .3s ease, transform .3s ease;
+  box-shadow: 0 4px 16px rgba(0,0,0,.4);
+}
+.install-btn--visible {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+.install-btn:hover {
+  background: var(--card);
+  border-color: var(--accent2);
+}
+
 /* ---- Misc ---- */
 .muted { color: var(--muted); }
 
