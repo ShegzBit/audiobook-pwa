@@ -1,0 +1,235 @@
+{% extends "base.html" %}
+{% block title %}Library — Web Novel TTS{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <h1>Library</h1>
+  <p class="page-sub">All tracked novels and their chapters.</p>
+</div>
+
+{% if not novel_data %}
+<div class="card empty-state">
+  <p class="empty-desc">No novels in your library yet.</p>
+  <a href="/" class="btn btn-primary">Add a Chapter</a>
+</div>
+{% else %}
+
+{% for item in novel_data %}
+<div class="card novel-card">
+  <div class="novel-header">
+    <div>
+      <h2 class="novel-title">{{ item.novel.title }}</h2>
+      <div class="novel-meta">
+        <span class="tag">{{ item.episode_count }} chapter{% if item.episode_count != 1 %}s{% endif %}</span>
+        {% if item.avg_synthesis_duration_seconds %}
+          {% set m = item.avg_synthesis_duration_seconds // 60 %}
+          {% set s = item.avg_synthesis_duration_seconds % 60 %}
+          <span class="tag">avg {% if m %}{{ '%d'|format(m) }}m {% endif %}{{ '%d'|format(s) }}s synth</span>
+        {% endif %}
+        {% if item.avg_word_count %}
+          <span class="tag">avg {{ '{:,}'.format(item.avg_word_count) }} words</span>
+        {% endif %}
+        {% if item.novel.source_index_url %}
+        <a href="{{ item.novel.source_index_url }}" target="_blank" class="tag tag-link">Index</a>
+        {% endif %}
+        <a href="/rss/{{ item.novel.id }}.xml" target="_blank" class="tag tag-link">RSS</a>
+      </div>
+    </div>
+    {% if item.latest and item.latest.chapter %}
+    <button class="btn btn-primary"
+            onclick="playEpisode({{ item.latest.id }}, '{{ item.latest.chapter.audio_url }}',
+                     {{ item.latest.listened_position_seconds }},
+                     '{{ item.latest.chapter.title | replace("'", "\\'") }}',
+                     {{ item.latest.chapter.word_count }},
+                     {{ item.novel.id }})">
+      Continue
+    </button>
+    {% endif %}
+  </div>
+
+  {% if item.episodes %}
+  <div class="episode-list">
+    {% for ep in item.episodes %}
+    <div class="episode-row {% if ep.listened_position_seconds > 0 %}ep-started{% endif %}">
+      <div class="ep-info">
+        <span class="ep-title">
+          {% if ep.chapter %}
+            {{ ep.chapter.title }}
+          {% else %}
+            <em class="muted">Processing…</em>
+          {% endif %}
+        </span>
+        {% if ep.chapter %}
+        <span class="ep-meta">{{ ep.chapter.word_count | default(0) }} words</span>
+        {% endif %}
+        {% if ep.listened_position_seconds > 0 and ep.chapter %}
+        <span class="ep-progress-text">
+          {{ "%.0f"|format(ep.listened_position_seconds // 60) }}:{{ "%02.0f"|format(ep.listened_position_seconds % 60) }} in
+        </span>
+        {% endif %}
+      </div>
+      <div class="ep-actions">
+        {% if ep.chapter %}
+        <button class="btn btn-sm btn-secondary"
+                onclick="playEpisode({{ ep.id }}, '{{ ep.chapter.audio_url }}',
+                         {{ ep.listened_position_seconds }},
+                         '{{ ep.chapter.title | replace("'", "\\'") }}',
+                         {{ ep.chapter.word_count }},
+                         {{ item.novel.id }})">
+          {% if ep.listened_position_seconds > 0 %}Resume{% else %}Play{% endif %}
+        </button>
+        {% endif %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>
+{% endfor %}
+
+{% endif %}
+
+<div id="library-batches-section" class="library-batches-section" style="display:none">
+  <h2 class="section-title">Previous Batches</h2>
+  <div id="library-batches-list"></div>
+</div>
+
+{% endblock %}
+
+{% block extra_js %}
+<script>
+  const PAGE = 'library';
+
+  function playEpisode(episodeId, audioUrl, startPos, title, wordCount, novelId) {
+    window._player.loadEpisode({
+      episodeId, audioUrl, startPos,
+      title, wordCount, novelId,
+    });
+  }
+
+  (function() {
+    const section = document.getElementById('library-batches-section');
+    const list = document.getElementById('library-batches-list');
+
+    function esc(s) {
+      if (!s) return '';
+      const d = document.createElement('div');
+      d.textContent = s;
+      return d.innerHTML;
+    }
+
+    function fmtDuration(sec) {
+      if (sec == null) return '';
+      const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
+      return m ? `${m}m ${s}s` : `${s}s`;
+    }
+
+    async function loadLibraryBatches() {
+      try {
+        const resp = await fetch('/api/batches?status=done,error,cancelled');
+        if (!resp.ok) return;
+        const batches = await resp.json();
+        if (!batches.length) return;
+
+        section.style.display = 'block';
+
+        const batchDetails = await Promise.all(
+          batches.map(b =>
+            fetch(`/api/batches/${b.batch_id}`).then(r => r.ok ? r.json() : null)
+          )
+        );
+
+        list.innerHTML = batchDetails.filter(Boolean).map(data => {
+          return `<div class="card batch-card collapsed" id="lib-batch-card-${data.batch_id}">
+            <div class="batch-header">
+              <div class="batch-info">
+                <span class="batch-title-row">
+                  <span class="batch-toggle" onclick="toggleLibBatch('${data.batch_id}')">&#9660;</span>
+                  <span class="batch-title">${esc(data.title)}</span>
+                </span>
+                <span class="batch-meta">${data.completed_chapters} / ${data.total_chapters} chapters</span>
+              </div>
+              <span class="batch-status-tag status-${data.status}">${data.status}</span>
+            </div>
+            <div class="batch-items" id="lib-batch-items-${data.batch_id}">
+              ${data.items.map(item => {
+                const title = item.chapter ? esc(item.chapter.title) : item.url.split('/').pop() || '…';
+                const syn = item.chapter?.synthesis_duration_seconds;
+                const aud = item.chapter?.audio_duration_seconds;
+                const timeParts = [];
+                if (syn != null) timeParts.push(`synth ${fmtDuration(syn)}`);
+                if (aud != null) timeParts.push(`audio ${fmtDuration(aud)}`);
+                const timeStr = timeParts.length ? timeParts.join(' · ') : '';
+                return `<div class="batch-item batch-item-${item.status}">
+                  <span class="item-num">#${item.chapter_number}</span>
+                  <span class="item-title">${title}</span>
+                  <span class="item-status-tag ${item.status}">${item.status}</span>
+                  ${timeStr ? `<span class="item-time tag">${esc(timeStr)}</span>` : ''}
+                  ${item.chapter ? `<button class="btn btn-sm btn-secondary item-play" data-audio="${esc(item.chapter.audio_url)}" data-title="${esc(item.chapter.title)}">Play</button>` : ''}
+                  ${item.chapter ? `<button class="btn btn-sm btn-secondary item-dl" data-audio="${esc(item.chapter.audio_url)}" data-title="${esc(item.chapter.title)}">DL</button>` : ''}
+                  ${item.error_msg ? `<span class="item-error">${esc(item.error_msg)}</span>` : ''}
+                </div>`;
+              }).join('')}
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-sm btn-danger" onclick="deleteLibBatch('${data.batch_id}')">Delete</button>
+            </div>
+          </div>`;
+        }).join('');
+
+        list.querySelectorAll('.item-play').forEach(btn => {
+          btn.addEventListener('click', () => {
+            window._player.loadEpisode({
+              episodeId: null,
+              audioUrl: btn.dataset.audio,
+              startPos: 0,
+              title: btn.dataset.title,
+              wordCount: 0,
+              novelId: null,
+              autoPlay: true,
+            });
+          });
+        });
+
+        list.querySelectorAll('.item-dl').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const a = document.createElement('a');
+            a.href = btn.dataset.audio;
+            a.download = btn.dataset.title.replace(/[^a-z0-9 ]/gi, '_') + '.mp3';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+          });
+        });
+
+      } catch (_) {}
+    }
+
+    window.toggleLibBatch = function(batchId) {
+      const card = document.getElementById(`lib-batch-card-${batchId}`);
+      if (!card) return;
+      card.classList.toggle('collapsed');
+    };
+
+    window.deleteLibBatch = async function(batchId) {
+      if (!confirm('Delete this batch and all its items?')) return;
+      try {
+        const resp = await fetch(`/api/batches/${batchId}`, { method: 'DELETE' });
+        if (!resp.ok) {
+          alert(resp.status === 404 ? 'Batch not found.' : 'Server error deleting batch.');
+          return;
+        }
+        const card = document.getElementById(`lib-batch-card-${batchId}`);
+        if (card) card.remove();
+        if (!list.querySelector('.batch-card')) {
+          section.style.display = 'none';
+        }
+      } catch (e) {
+        alert('Network error: ' + e.message);
+      }
+    };
+
+    loadLibraryBatches();
+  })();
+</script>
+{% endblock %}

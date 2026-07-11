@@ -1,0 +1,128 @@
+{% extends "base.html" %}
+{% block title %}Reader — Web Novel TTS{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <h1>Chapter Reader</h1>
+  <p class="page-sub">Paste a chapter URL, pick a voice, and get an audiobook.</p>
+</div>
+
+<div class="card" id="submit-card">
+  <div class="field">
+    <label for="url-input">Chapter URL</label>
+    <input type="url" id="url-input" class="input"
+           placeholder="https://www.wuxiaspot.com/novel/..." />
+  </div>
+
+  <div class="row-2">
+    <div class="field">
+      <label for="voice-select">Voice</label>
+      <select id="voice-select" class="input">
+        {% for key, label in voices.items() %}
+        <option value="{{ key }}"
+          {% if key == default_voice %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <div class="rate-header">
+        <label for="rate-range">Speed</label>
+        <span id="rate-label" class="rate-value">+0%</span>
+      </div>
+      <input type="range" id="rate-range" min="-30" max="30" step="5" value="0" class="range" />
+    </div>
+  </div>
+
+  <div class="toggles-row">
+    <div class="field toggle-field">
+      <label class="toggle-label">
+        <input type="checkbox" id="toggle-auto-queue" checked />
+        <span class="toggle-slider"></span>
+        <span class="toggle-text">Auto-queue</span>
+      </label>
+    </div>
+    <div class="field toggle-field">
+      <label class="toggle-label">
+        <input type="checkbox" id="toggle-auto-download" checked />
+        <span class="toggle-slider"></span>
+        <span class="toggle-text">Auto-download</span>
+      </label>
+    </div>
+    <div class="field toggle-field">
+      <label class="toggle-label">
+        <input type="checkbox" id="toggle-auto-play" checked />
+        <span class="toggle-slider"></span>
+        <span class="toggle-text">Auto-play</span>
+      </label>
+    </div>
+  </div>
+
+  <div class="btn-row">
+    <button id="btn-submit" class="btn btn-primary">Generate Audio</button>
+  </div>
+
+  <div id="job-status" class="job-status" style="display:none">
+    <div class="status-row">
+      <div class="spinner" id="status-spinner"></div>
+      <span id="status-label" class="status-label">Queued…</span>
+    </div>
+    <div id="progress-bar-wrap" class="progress-bar-wrap" style="display:none">
+      <div class="progress-track">
+        <div id="progress-bar-fill" class="progress-fill" style="width:0%"></div>
+        <span id="progress-pct" class="progress-pct">0%</span>
+      </div>
+      <span id="progress-msg" class="progress-msg"></span>
+    </div>
+    <div id="captcha-block" class="captcha-block" style="display:none">
+      <div class="captcha-text">
+        <strong>Human verification needed</strong>
+        <p>This site is blocking automated access. Open the chapter URL in your browser,
+           solve any challenge that appears, then click <strong>Retry</strong>.</p>
+      </div>
+      <div class="captcha-actions">
+        <a id="captcha-open-link" href="#" target="_blank" class="btn btn-secondary">
+          Open in Browser
+        </a>
+        <button id="btn-retry" class="btn btn-primary">Retry</button>
+      </div>
+    </div>
+    <div id="error-block" class="error-block" style="display:none">
+      <span id="error-msg"></span>
+      <button id="btn-retry-error" class="btn btn-sm btn-secondary" style="margin-left:.5rem">Retry</button>
+    </div>
+  </div>
+</div>
+
+<div id="player-card" class="card player-card" style="display:none">
+  <div class="player-header">
+    <div class="player-meta">
+      <h2 class="player-title" id="player-title">—</h2>
+      <div class="player-tags">
+        <span class="tag" id="player-words">— words</span>
+        <span class="tag" id="player-dur">— min</span>
+        <span class="tag" id="player-synth"></span>
+      </div>
+    </div>
+    <a id="player-download" href="#" download class="btn btn-sm btn-secondary">Download</a>
+  </div>
+  <p class="player-hint">Audio controls appear in the bar at the bottom of the page.
+    <span id="novel-stats" class="novel-stats muted" style="display:none"></span></p>
+  <div id="next-chapter-row" class="next-row" style="display:none">
+    <span class="next-label">Next chapter detected —</span>
+    <button id="btn-queue-next" class="btn btn-sm btn-primary">Queue it now</button>
+    <span id="next-queued-msg" style="display:none" class="status-ok">Queuing…</span>
+  </div>
+</div>
+
+<div id="recent-card" class="card" style="display:none">
+  <h3 class="card-title">Recent Chapters</h3>
+  <div id="recent-list" class="episode-list"></div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+  // Passed from server
+  const PAGE = 'reader';
+</script>
+{% endblock %}

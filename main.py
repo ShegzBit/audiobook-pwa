@@ -1,0 +1,601 @@
+"""
+main.py — FastAPI application for Web Novel TTS.
+Phases 1-5: pipeline, job queue, library, captcha handling, auth + RSS.
+"""
+
+import os
+import statistics
+import uuid
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from jinja2 import Environment, FileSystemLoader
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from auth import (
+    COOKIE_MAX_AGE,
+    COOKIE_NAME,
+    SHARED_PASSWORD,
+    check_password,
+    is_authenticated,
+    make_auth_cookie,
+)
+from database import SessionLocal, get_db, init_db, safe_close
+from models import Batch, BatchItem, Chapter, Episode, Job, Novel
+from worker import batch_executor, enqueue_job, generate_batch_urls, process_batch, shutdown
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    os.makedirs("output", exist_ok=True)
+    init_db()
+
+    db = SessionLocal()
+    try:
+        stuck = db.query(Job).filter(
+            Job.status.in_(["queued", "fetching", "extracting", "synthesizing"])
+        ).all()
+        for j in stuck:
+            j.status = "error"
+            j.error_msg = "Server restarted while this job was running — please retry."
+
+        stuck_batches = db.query(Batch).filter(
+            Batch.status == "running"
+        ).all()
+        for b in stuck_batches:
+            b.status = "error"
+            b.error_msg = "Server restarted while this batch was running."
+
+        stuck_batch_items = db.query(BatchItem).filter(
+            BatchItem.batch_id.in_([b.id for b in stuck_batches]),
+            BatchItem.status.in_(["pending", "queued"]),
+        ).all()
+        for bi in stuck_batch_items:
+            bi.status = "error"
+            bi.error_msg = "Server restarted while this batch was running."
+
+        db.commit()
+    finally:
+        safe_close(db)
+    yield
+    shutdown()
+
+
+app = FastAPI(title="Web Novel TTS", lifespan=lifespan)
+os.makedirs("output", exist_ok=True)
+app.mount("/output", StaticFiles(directory="output"), name="output")
+app.mount("/static", StaticFiles(directory="static"), name="static")
+_jinja_env = Environment(loader=FileSystemLoader("templates"), autoescape=True, cache_size=0)
+templates = Jinja2Templates(env=_jinja_env)
+
+VOICES = {
+    "en-US-BrianNeural": "Brian — US Male (Warm)",
+    "en-US-AndrewNeural": "Andrew — US Male",
+    "en-US-EmmaNeural": "Emma — US Female (Warm)",
+    "en-US-AvaNeural": "Ava — US Female",
+    "en-GB-RyanNeural": "Ryan — UK Male",
+    "en-GB-SoniaNeural": "Sonia — UK Female",
+    "en-AU-WilliamNeural": "William — AU Male",
+    "en-AU-NatashaNeural": "Natasha — AU Female",
+}
+
+DEFAULT_VOICE = "en-US-BrianNeural"
+DEFAULT_RATE = "+0%"
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _auth_redirect(request: Request):
+    if not is_authenticated(request):
+        return RedirectResponse("/login", status_code=302)
+    return None
+
+
+def _api_auth(request: Request):
+    if not is_authenticated(request):
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+
+def _fmt_duration(sec: float | None) -> str | None:
+    if sec is None:
+        return None
+    m = int(sec // 60)
+    s = int(sec % 60)
+    if m:
+        return f"{m}m {s}s"
+    return f"{s}s"
+
+
+def _novel_averages(db, novel_id: int) -> dict:
+    eps = (
+        db.query(Episode)
+        .filter(Episode.novel_id == novel_id, Episode.chapter_id.isnot(None))
+        .all()
+    )
+    chapters = [e.chapter for e in eps if e.chapter]
+    synths = [c.synthesis_duration_seconds for c in chapters if c.synthesis_duration_seconds]
+    wcs = [c.word_count for c in chapters if c.word_count]
+    return {
+        "avg_synthesis_duration_seconds": statistics.mean(synths) if synths else None,
+        "avg_word_count": round(statistics.mean(wcs)) if wcs else None,
+    }
+
+
+def _xml_escape(s: str) -> str:
+    return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def _chapter_dict(ch: Chapter) -> dict:
+    return {
+        "id": ch.id,
+        "title": ch.title,
+        "word_count": ch.word_count,
+        "audio_url": f"/output/{os.path.basename(ch.audio_path)}",
+        "next_chapter_url": ch.next_chapter_url,
+        "novel_id": ch.novel_id,
+        "synthesis_duration_seconds": ch.synthesis_duration_seconds,
+        "audio_duration_seconds": ch.audio_duration_seconds,
+    }
+
+
+def _episode_dict(ep: Episode) -> dict:
+    return {
+        "id": ep.id,
+        "chapter_url": ep.chapter_url,
+        "chapter_number": ep.chapter_number,
+        "listened_position_seconds": ep.listened_position_seconds,
+        "chapter": _chapter_dict(ep.chapter) if ep.chapter else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# HTML Pages
+# ---------------------------------------------------------------------------
+
+@app.get("/")
+async def index(request: Request):
+    redir = _auth_redirect(request)
+    if redir:
+        return redir
+    return templates.TemplateResponse(request, "index.html", {
+        "voices": VOICES,
+        "default_voice": DEFAULT_VOICE,
+        "default_rate": DEFAULT_RATE,
+        "auth_enabled": bool(SHARED_PASSWORD),
+    })
+
+
+@app.get("/library")
+async def library(request: Request, db: Session = Depends(get_db)):
+    redir = _auth_redirect(request)
+    if redir:
+        return redir
+    novels = db.query(Novel).order_by(Novel.created_at.desc()).all()
+    novel_data = []
+    for n in novels:
+        episodes = (
+            db.query(Episode)
+            .filter(Episode.novel_id == n.id)
+            .order_by(Episode.created_at.asc())
+            .all()
+        )
+        latest = next((e for e in reversed(episodes) if e.chapter_id), None)
+        avgs = _novel_averages(db, n.id)
+        novel_data.append({
+            "novel": n,
+            "episodes": episodes,
+            "episode_count": len(episodes),
+            "latest": latest,
+            "avg_synthesis_duration_seconds": avgs["avg_synthesis_duration_seconds"],
+            "avg_word_count": avgs["avg_word_count"],
+        })
+    return templates.TemplateResponse(request, "library.html", {
+        "novel_data": novel_data,
+        "auth_enabled": bool(SHARED_PASSWORD),
+    })
+
+
+@app.get("/login")
+async def login_page(request: Request):
+    if not SHARED_PASSWORD:
+        return RedirectResponse("/", status_code=302)
+    if is_authenticated(request):
+        return RedirectResponse("/", status_code=302)
+    return templates.TemplateResponse(request, "login.html", {"error": None})
+
+
+@app.post("/login")
+async def login(request: Request):
+    form = await request.form()
+    password = str(form.get("password", ""))
+    if check_password(password):
+        response = RedirectResponse("/", status_code=302)
+        response.set_cookie(
+            COOKIE_NAME, make_auth_cookie(),
+            max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax",
+        )
+        return response
+    return templates.TemplateResponse(request, "login.html", {"error": "Incorrect password."})
+
+
+@app.get("/logout")
+async def logout():
+    response = RedirectResponse("/login", status_code=302)
+    response.delete_cookie(COOKIE_NAME)
+    return response
+
+
+# ---------------------------------------------------------------------------
+# API — Jobs
+# ---------------------------------------------------------------------------
+
+class SubmitRequest(BaseModel):
+    url: str
+    voice: str = DEFAULT_VOICE
+    rate: str = DEFAULT_RATE
+
+
+@app.post("/api/chapters")
+async def submit_chapter(req: SubmitRequest, request: Request):
+    _api_auth(request)
+    url = req.url.strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="URL is required.")
+    if req.voice not in VOICES:
+        raise HTTPException(status_code=400, detail="Invalid voice.")
+    job_id = enqueue_job(url, req.voice, req.rate)
+    return {"job_id": job_id}
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job(job_id: str, request: Request, db: Session = Depends(get_db)):
+    _api_auth(request)
+    job = db.query(Job).filter(Job.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+
+    result: dict = {
+        "job_id": job.id,
+        "status": job.status,
+        "url": job.url,
+        "error": job.error_msg,
+        "progress_pct": job.progress_pct,
+        "progress_msg": job.progress_msg,
+        "created_at": job.created_at.isoformat() if job.created_at else None,
+    }
+
+    if job.status == "done" and job.chapter:
+        ch = job.chapter
+        result["chapter"] = _chapter_dict(ch)
+        if ch.novel_id:
+            ep = (
+                db.query(Episode)
+                .filter(Episode.novel_id == ch.novel_id, Episode.chapter_url == ch.url)
+                .first()
+            )
+            if ep:
+                result["episode"] = {
+                    "id": ep.id,
+                    "listened_position_seconds": ep.listened_position_seconds,
+                }
+
+    return result
+
+
+@app.post("/api/jobs/{job_id}/retry")
+async def retry_job(job_id: str, request: Request, db: Session = Depends(get_db)):
+    _api_auth(request)
+    job = db.query(Job).filter(Job.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if job.status not in ("captcha_blocked", "error"):
+        raise HTTPException(status_code=400, detail="Job is not in a retryable state.")
+    new_job_id = enqueue_job(job.url, job.voice, job.rate)
+    return {"job_id": new_job_id}
+
+
+# ---------------------------------------------------------------------------
+# API — Novels + Episodes
+# ---------------------------------------------------------------------------
+
+@app.get("/api/novels")
+async def list_novels(request: Request, db: Session = Depends(get_db)):
+    _api_auth(request)
+    novels = db.query(Novel).order_by(Novel.created_at.desc()).all()
+    result = []
+    for n in novels:
+        ep_count = db.query(Episode).filter(Episode.novel_id == n.id).count()
+        latest = (
+            db.query(Episode)
+            .filter(Episode.novel_id == n.id, Episode.chapter_id.isnot(None))
+            .order_by(Episode.created_at.desc())
+            .first()
+        )
+        avgs = _novel_averages(db, n.id)
+        result.append({
+            "id": n.id,
+            "title": n.title,
+            "source_index_url": n.source_index_url,
+            "episode_count": ep_count,
+            "latest_episode": _episode_dict(latest) if latest else None,
+            "created_at": n.created_at.isoformat(),
+            **avgs,
+        })
+    return result
+
+
+@app.get("/api/novels/{novel_id}")
+async def get_novel(novel_id: int, request: Request, db: Session = Depends(get_db)):
+    _api_auth(request)
+    novel = db.query(Novel).filter(Novel.id == novel_id).first()
+    if not novel:
+        raise HTTPException(status_code=404, detail="Novel not found.")
+    episodes = (
+        db.query(Episode)
+        .filter(Episode.novel_id == novel_id)
+        .order_by(Episode.created_at.asc())
+        .all()
+    )
+    avgs = _novel_averages(db, novel_id)
+    return {
+        "id": novel.id,
+        "title": novel.title,
+        "source_index_url": novel.source_index_url,
+        "episodes": [_episode_dict(ep) for ep in episodes],
+        "created_at": novel.created_at.isoformat(),
+        **avgs,
+    }
+
+
+class QueueNextRequest(BaseModel):
+    current_episode_id: int
+
+
+@app.post("/api/novels/{novel_id}/queue-next")
+async def queue_next(
+    novel_id: int,
+    req: QueueNextRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    _api_auth(request)
+    ep = db.query(Episode).filter(Episode.id == req.current_episode_id).first()
+    if not ep or not ep.chapter:
+        raise HTTPException(status_code=404, detail="Episode or chapter not found.")
+    next_url = ep.chapter.next_chapter_url
+    if not next_url:
+        return {"message": "No next chapter URL detected.", "job_id": None}
+    job_id = enqueue_job(next_url, ep.chapter.voice, ep.chapter.rate)
+    return {"job_id": job_id, "next_url": next_url}
+
+
+class PositionUpdate(BaseModel):
+    position_seconds: float
+
+
+@app.patch("/api/episodes/{episode_id}/position")
+async def update_position(
+    episode_id: int,
+    req: PositionUpdate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    _api_auth(request)
+    ep = db.query(Episode).filter(Episode.id == episode_id).first()
+    if not ep:
+        raise HTTPException(status_code=404, detail="Episode not found.")
+    ep.listened_position_seconds = req.position_seconds
+    db.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# RSS Feed (Phase 5)
+# ---------------------------------------------------------------------------
+
+@app.get("/rss/{novel_id}.xml")
+async def rss_feed(novel_id: int, request: Request, db: Session = Depends(get_db)):
+    _api_auth(request)
+    novel = db.query(Novel).filter(Novel.id == novel_id).first()
+    if not novel:
+        raise HTTPException(status_code=404, detail="Novel not found.")
+
+    base_url = str(request.base_url).rstrip("/")
+    episodes = (
+        db.query(Episode)
+        .filter(Episode.novel_id == novel_id, Episode.chapter_id.isnot(None))
+        .order_by(Episode.created_at.asc())
+        .all()
+    )
+
+    items_xml = ""
+    for ep in episodes:
+        ch = ep.chapter
+        if not ch:
+            continue
+        audio_url = f"{base_url}/output/{os.path.basename(ch.audio_path)}"
+        pub_date = ep.created_at.strftime("%a, %d %b %Y %H:%M:%S +0000")
+        items_xml += f"""
+    <item>
+      <title>{_xml_escape(ch.title)}</title>
+      <enclosure url="{_xml_escape(audio_url)}" type="audio/mpeg" length="0"/>
+      <pubDate>{pub_date}</pubDate>
+      <guid>{_xml_escape(ep.chapter_url)}</guid>
+    </item>"""
+
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>{_xml_escape(novel.title)}</title>
+    <description>Generated by Web Novel TTS</description>
+    <link>{_xml_escape(novel.source_index_url or base_url)}</link>
+    <itunes:author>Web Novel TTS</itunes:author>{items_xml}
+  </channel>
+</rss>"""
+
+    return Response(content=rss_xml, media_type="application/rss+xml")
+
+
+# ---------------------------------------------------------------------------
+# Batch page + API
+# ---------------------------------------------------------------------------
+
+class CreateBatchRequest(BaseModel):
+    source_url: str
+    total_chapters: int = 10
+    voice: str = DEFAULT_VOICE
+    rate: str = DEFAULT_RATE
+
+
+@app.get("/batch")
+async def batch_page(request: Request):
+    redir = _auth_redirect(request)
+    if redir:
+        return redir
+    return templates.TemplateResponse(request, "batch.html", {
+        "voices": VOICES,
+        "default_voice": DEFAULT_VOICE,
+        "default_rate": DEFAULT_RATE,
+        "auth_enabled": bool(SHARED_PASSWORD),
+    })
+
+
+@app.post("/api/batches")
+async def create_batch(req: CreateBatchRequest, request: Request):
+    _api_auth(request)
+    src = req.source_url.strip()
+    if not src:
+        raise HTTPException(status_code=400, detail="Source URL is required.")
+    if req.voice not in VOICES:
+        raise HTTPException(status_code=400, detail="Invalid voice.")
+    if req.total_chapters < 1 or req.total_chapters > 50:
+        raise HTTPException(status_code=400, detail="Chapters must be between 1 and 50.")
+
+    try:
+        urls, novel_title = generate_batch_urls(src, req.total_chapters)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to generate URLs: {e}")
+
+    if not urls:
+        raise HTTPException(status_code=400, detail="Could not extract any chapter URLs from that source.")
+
+    batch_id = str(uuid.uuid4())
+    db = SessionLocal()
+    try:
+        batch = Batch(
+            id=batch_id,
+            title=novel_title,
+            source_url=src,
+            voice=req.voice,
+            rate=req.rate,
+            total_chapters=len(urls),
+            status="running",
+        )
+        db.add(batch)
+        for i, url in enumerate(urls):
+            db.add(BatchItem(
+                batch_id=batch_id,
+                chapter_number=i + 1,
+                url=url,
+                status="pending",
+            ))
+        db.commit()
+    finally:
+        safe_close(db)
+
+    batch_executor.submit(process_batch, batch_id)
+
+    return {"batch_id": batch_id, "total": len(urls)}
+
+
+@app.get("/api/batches")
+async def list_batches(request: Request, db: Session = Depends(get_db), status: str = None):
+    _api_auth(request)
+    query = db.query(Batch)
+    if status:
+        statuses = status.split(",")
+        query = query.filter(Batch.status.in_(statuses))
+    batches = query.order_by(Batch.created_at.desc()).all()
+    return [{
+        "batch_id": b.id,
+        "title": b.title or "Unknown",
+        "total_chapters": b.total_chapters,
+        "completed_chapters": b.completed_chapters,
+        "status": b.status,
+        "error_msg": b.error_msg,
+        "created_at": b.created_at.isoformat() if b.created_at else None,
+    } for b in batches]
+
+
+@app.get("/api/batches/{batch_id}")
+async def get_batch(batch_id: str, request: Request, db: Session = Depends(get_db)):
+    _api_auth(request)
+    batch = db.query(Batch).filter(Batch.id == batch_id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found.")
+
+    items = db.query(BatchItem).filter(
+        BatchItem.batch_id == batch_id
+    ).order_by(BatchItem.chapter_number).all()
+
+    return {
+        "batch_id": batch.id,
+        "title": batch.title,
+        "source_url": batch.source_url,
+        "total_chapters": batch.total_chapters,
+        "completed_chapters": batch.completed_chapters,
+        "status": batch.status,
+        "error_msg": batch.error_msg,
+        "created_at": batch.created_at.isoformat() if batch.created_at else None,
+        "items": [_batch_item_dict(it) for it in items],
+    }
+
+
+def _batch_item_dict(item: BatchItem) -> dict:
+    d = {
+        "id": item.id,
+        "chapter_number": item.chapter_number,
+        "url": item.url,
+        "status": item.status,
+        "error_msg": item.error_msg,
+    }
+    if item.chapter:
+        d["chapter"] = _chapter_dict(item.chapter)
+    else:
+        d["chapter"] = None
+    return d
+
+
+@app.post("/api/batches/{batch_id}/cancel")
+async def cancel_batch(batch_id: str, request: Request, db: Session = Depends(get_db)):
+    _api_auth(request)
+    batch = db.query(Batch).filter(Batch.id == batch_id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found.")
+    if batch.status != "running":
+        raise HTTPException(status_code=400, detail="Batch is not running.")
+    batch.status = "cancelled"
+    db.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/batches/{batch_id}")
+async def delete_batch(batch_id: str, request: Request, db: Session = Depends(get_db)):
+    _api_auth(request)
+    batch = db.query(Batch).filter(Batch.id == batch_id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found.")
+    db.delete(batch)
+    db.commit()
+    return {"ok": True}
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("main:app", host="0.0.0.0", port=5000, reload=False)

@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}Batch — Web Novel TTS{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <h1>Batch Download</h1>
+  <p class="page-sub">Process multiple chapters in sequence. Enter a starting URL and how many chapters to process.</p>
+</div>
+
+<div class="card" id="batch-form-card">
+  <div class="field">
+    <label for="batch-url">Starting Chapter URL</label>
+    <input type="url" id="batch-url" class="input"
+           placeholder="https://www.wuxiaspot.com/novel/..." />
+  </div>
+
+  <div class="row-2">
+    <div class="field">
+      <label for="batch-voice">Voice</label>
+      <select id="batch-voice" class="input">
+        {% for key, label in voices.items() %}
+        <option value="{{ key }}"
+          {% if key == default_voice %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="batch-chapters">Number of Chapters</label>
+      <input type="number" id="batch-chapters" class="input"
+             value="10" min="1" max="50" />
+    </div>
+  </div>
+
+  <div class="field" style="margin-top:1rem">
+    <div class="rate-header">
+      <label for="batch-rate">Speed</label>
+      <span id="batch-rate-label" class="rate-value">+0%</span>
+    </div>
+    <input type="range" id="batch-rate" min="-30" max="30" step="5" value="0" class="range" />
+  </div>
+
+  <div class="toggles-row">
+    <div class="field toggle-field">
+      <label class="toggle-label">
+        <input type="checkbox" id="toggle-batch-auto-queue" checked />
+        <span class="toggle-slider"></span>
+        <span class="toggle-text">Auto-queue</span>
+      </label>
+    </div>
+    <div class="field toggle-field">
+      <label class="toggle-label">
+        <input type="checkbox" id="toggle-batch-auto-download" checked />
+        <span class="toggle-slider"></span>
+        <span class="toggle-text">Auto-download</span>
+      </label>
+    </div>
+    <div class="field toggle-field">
+      <label class="toggle-label">
+        <input type="checkbox" id="toggle-batch-auto-play" checked />
+        <span class="toggle-slider"></span>
+        <span class="toggle-text">Auto-play</span>
+      </label>
+    </div>
+  </div>
+
+  <div class="btn-row">
+    <button id="btn-start-batch" class="btn btn-primary btn-full">Start Batch</button>
+  </div>
+
+  <div id="batch-submit-status" class="job-status" style="display:none">
+    <div class="status-row">
+      <div class="spinner" id="batch-submit-spinner"></div>
+      <span id="batch-submit-label" class="status-label">Generating chapter URLs…</span>
+    </div>
+  </div>
+</div>
+
+<div id="batch-list"></div>
+{% endblock %}
+
+{% block extra_js %}
+<script>const PAGE = 'batch';</script>
+<script src="/static/batch.js"></script>
+{% endblock %}
